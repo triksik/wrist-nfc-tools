@@ -5,11 +5,17 @@ flipped for what watch platforms actually allow. Design and the
 verified platform constraints are in [SPEC.md](SPEC.md).
 
 The watch becomes a programmable NFC tag: pick a profile (link,
-text, contact card, Wi-Fi, location, phone/email/SMS, or a tag
-learned from your phone), tap your wrist to a phone, and the phone
-receives it — no app needed on the phone. Where a watch exposes a
-real NFC reader to apps, the same app also reads and writes
-physical tags. A diagnostics screen shows exactly what each watch
+text, contact card, Wi-Fi, location, phone/email/SMS, Bluetooth,
+crypto address, live TOTP, fortune, tap counter, or a tag learned
+from your phone), tap your wrist to a phone, and the phone
+receives it — no app needed on the phone. Secret profiles are
+AES-256-GCM encrypted with your password, so a tap only ever
+shares ciphertext, and an optional PIN locks the app. A
+saved-tags library (favorite, emulate, write, rename), a Detect
+Reader APDU log, and — where a watch exposes a real NFC reader —
+a tag toolbox (memory dump, clone, erase, NTAG passwords, MIFARE
+Classic dictionary attack on Wear OS) make it a lab, not just a
+form. A diagnostics screen shows exactly what each watch
 exposes, because that varies wildly by model and firmware.
 
 ## Download
@@ -48,7 +54,8 @@ Build notes in `asteroid/README.md`.
 
 ## Status
 
-v0.1, built 2026-12-17. Cross-compiled packages and host-side
-logic tests; **not yet verified on real NFC hardware** on either
-platform. The first real test is the Wear OS APK on a TicWatch
+v0.2, built 2026-12-18 (v0.1 on 2026-12-17). Cross-compiled
+packages, host-side logic tests (121 Wear OS, 81 AsteroidOS), and
+the AsteroidOS UI verified in the official emulator; **not yet
+verified on real NFC hardware** on either platform. The first real test is the Wear OS APK on a TicWatch
 Pro 3 Ultra: diagnostics screen first, then tap-to-phone.

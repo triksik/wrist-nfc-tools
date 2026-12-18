@@ -1,4 +1,4 @@
-# Wrist NFC Tools — shared spec (v0.1)
+# Wrist NFC Tools — shared spec (v0.2)
 
 An NFC Tools equivalent for watches, flipped for what watch platforms
 actually allow. Broad by design: runtime capability detection, no
@@ -106,3 +106,82 @@ the ground truth per device; nothing is assumed from the model.
   Pocket Arcade, IPK via CPack.
 - Pure NDEF/Type-4 logic separated from platform code on both
   sides and host-tested where possible.
+
+## v0.2 additions (2026-12-18, Achraf: "useful and fun, not a demo")
+
+### Encrypted secret profiles
+- New kind `secret`: value = plaintext secret text, extra = password.
+  The password is stored on-watch only and NEVER leaves in NDEF.
+- Shared/written NDEF: single MIME record
+  `application/vnd.wristnfc.secret`, payload =
+  `WNFC1` magic (5) | salt 16 | nonce 12 | AES-256-GCM ciphertext+tag.
+  Key = PBKDF2-HMAC-SHA256(password UTF-8, salt, 100000 iters, 32 B).
+- Decrypt flow: a learned/read secret record prompts for the
+  password on-watch; wrong password = GCM tag failure, reported
+  plainly, no partial plaintext.
+- Cross-platform test vector (both suites must pass it):
+  password `hunter2`, salt 00..0f, nonce 00..0b,
+  plaintext `meet at the dock` ->
+  payload hex (computed with Node crypto reference):
+  574e464331000102030405060708090a0b0c0d0e0f000102030405060708090a0b
+  cc8bf3571f6c5b61d5631473abb525cd09cc3a36f03f6587bbeb8f393943cf09
+  (one line, no space). Both suites pin it; mismatch = stop.
+
+### App PIN lock
+- Optional 4-8 digit PIN, stored as PBKDF2-HMAC-SHA256 hash+salt
+  (100000 iters) in profile store settings; when set, app asks
+  on launch and before revealing secret plaintext / editing
+  secrets. No PIN recovery (say so in UI).
+
+### More profile kinds
+- `bt`: Bluetooth pairing record, MIME
+  `application/vnd.bluetooth.ep.oob`, value = MAC `AA:BB:CC:DD:EE:FF`,
+  payload = length(2 LE incl. itself=8) | type 0x01 | MAC reversed.
+- `crypto`: value = address, shared as URI `bitcoin:<address>`
+  (prefix selectable in extra: bitcoin/ethereum/litecoin/dogecoin).
+- `totp`: value = base32 secret, extra = issuer/label. Watch shows
+  live 6-digit TOTP (HMAC-SHA1, 30 s) with countdown; sharing sends
+  `otpauth://totp/<label>?secret=<base32>&issuer=<issuer>` URI.
+  RFC 6238 test vector in both suites.
+- `fortune`: value = newline-separated lines; each share/tap serves
+  a random line as text record. Fun, zero config.
+- `counter`: value = label, extra = current count; each successful
+  tap increments and persists; shared text = `<label>: <count>`.
+
+### Tag toolbox (reader-gated, honest capability reporting)
+- Memory dump: hex+ASCII viewer of tag memory (Type 2 pages via
+  READ 0x30 / nfcd ReadData+Transceive; Wear via NfcA transceive).
+- Clone: dump saved, then written page-by-page to another tag
+  (skip UID/lock/OTP pages 0-3 and config pages; verify by re-read).
+- Erase/format: zero user pages / empty NDEF, with confirm.
+- NTAG/Ultralight password: set PWD+PACK+AUTH0 (protect from page
+  4), remove (AUTH0=0xFF), and authenticate (0x1B PWD -> PACK check)
+  to read/write protected tags. Warn clearly: wrong config can
+  lock a tag permanently; never set PROT/LOCK bits.
+- MIFARE Classic: Wear only where `MifareClassic` is exposed —
+  sector dump with default-key dictionary (FFFFFFFFFFFF, A0A1A2A3A4A5,
+  D3F7D3F7D3F7, 000000000000, B0B1B2B3B4B5, 4D3A99C351DD,
+  1A982C7E459A, AABBCCDDEEFF, 714C5C886E97, 587EE5F9350F,
+  A0478CC39091, 533CB6C723F6, 8FD0A4F256E9), custom key entry,
+  sector write. AsteroidOS/nfcd has no Classic Crypto1 auth API:
+  detect and report unsupported, do not fake it.
+- Raw NDEF hex viewer/editor for learned/custom profiles.
+- History log: timestamped taps, learns, reads, writes, decrypts
+  (no secret plaintext/passwords in log), capped at 100 entries.
+
+### Tools (no NFC needed, fun + useful)
+- Password generator: length + charset toggles, crypto RNG,
+  one-tap save as secret/text profile.
+- Dice/coin: roll, share result as text profile.
+
+Version bump: app 0.2.0 both platforms. Release notes and README
+must describe v0.2 accurately (sweep stale v0.1 wording).
+
+### Flipper-style engagement (Achraf, 2026-12-18)
+Saved-tags library (named, favorite, emulate/write/rename/delete),
+add-manually by UID+type, Detect Reader APDU session log,
+tag info card with chip identification (NTAG213/215/216,
+Ultralight, Classic 1K/4K from ATQA/SAK/UID/memory size),
+dictionary-attack progress UX where auth exists (Classic keys on
+Wear, NTAG password candidates on Asteroid). UID emulation only
+where the platform truly allows; otherwise honest capability line.
