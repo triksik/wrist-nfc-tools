@@ -1,0 +1,81 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Run host logic tests (both platforms)
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash wearos/tests/run.sh
+          g++ -std=c++17 -Iasteroid/src asteroid/tests/test_ndefcodec.cpp \
+            asteroid/src/ndefcodec.cpp asteroid/src/type4tag.cpp -o /tmp/nfc-test
+          /tmp/nfc-test
+
+      - name: Install Android SDK pieces (API 30 = Wear OS 3.5)
+        # Direct zips: sdkmanager downloads have stalled mid-way in CI.
+        run: |
+          mkdir -p "$ANDROID_SDK_ROOT/platforms" "$ANDROID_SDK_ROOT/build-tools"
+          curl -fsSL -o /tmp/platform.zip \
+            https://dl.google.com/android/repository/platform-30_r03.zip
+          curl -fsSL -o /tmp/build-tools.zip \
+            https://dl.google.com/android/repository/build-tools_r30.0.3-linux.zip
+          unzip -q /tmp/platform.zip -d "$ANDROID_SDK_ROOT/platforms"
+          unzip -q /tmp/build-tools.zip -d "$ANDROID_SDK_ROOT/build-tools"
+          ls "$ANDROID_SDK_ROOT/platforms" "$ANDROID_SDK_ROOT/build-tools"
+
+      - name: Build Wear OS APK
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          bash wearos/build.sh
+          ls -lh wearos/wrist-nfc-tools.apk
+          cp wearos/wrist-nfc-tools.apk ./wrist-nfc-tools.apk
+
+      - name: Download AsteroidOS Qt6 SDK
+        run: |
+          curl -fsSL -o /tmp/asteroid-sdk.sh \
+            https://release.asteroidos.org/nightlies/sdk/oecore-meta-toolchain-qt6-x86_64-armv7vehf-neon-sturgeon-toolchain-nodistro.0.sh
+          sh /tmp/asteroid-sdk.sh -y -d "$HOME/asteroid-sdk"
+
+      - name: Fetch AsteroidOS deps (ECM + libasteroidapp6)
+        run: sh tools/fetch-asteroid-deps.sh "$HOME/asteroid-sdk" "$HOME/asteroid-deps"
+
+      - name: Build AsteroidOS IPK
+        run: |
+          export CMAKE_PROGRAM_PATH="$HOME/asteroid-sdk/sysroots/armv7vehf-neon-oe-linux-gnueabi/usr/bin/"
+          export PATH="$HOME/asteroid-deps/bin:$PATH"
+          # shellcheck disable=SC1091
+          source "$HOME/asteroid-sdk/environment-setup-armv7vehf-neon-oe-linux-gnueabi"
+          cmake -S asteroid -B asteroid/build -DCMAKE_INSTALL_PREFIX:PATH=/usr \
+            -DECM_DIR="$HOME/asteroid-deps/share/ECM/cmake" \
+            -DAsteroidApp6_DIR="$HOME/asteroid-deps/lib/cmake/asteroidapp6"
+          cmake --build asteroid/build --target package
+          ls -lh asteroid/build/*.ipk
+          cp asteroid/build/*.ipk ./asteroid-nfc-tools.ipk
+
+      - name: Publish release with APK + IPK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v0.1.${{ github.run_number }}"
+          gh release create "$TAG" wrist-nfc-tools.apk asteroid-nfc-tools.ipk \
+            --title "Wrist NFC Tools $TAG" \
+            --notes "Wear OS APK (debug-signed, sideload) and AsteroidOS IPK (opkg install). The watch acts as a programmable NFC tag (link, text, contact, Wi-Fi, location, learned tags) tapped to a phone; tag reading/writing activates where the watch exposes a reader. Not yet verified on NFC hardware — see README and SPEC.md for platform limits and install steps."
