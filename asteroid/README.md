@@ -11,10 +11,42 @@ Tools) can write a new one into the watch ("learned tag").
 ## What it does
 
 - **Profiles** — link, text, phone, email, SMS, location,
-  contact (vCard), Wi-Fi, and custom raw-NDEF profiles, stored
-  as the SPEC JSON in Qt.labs.settings. Tap a profile to make
-  it active and share it; edit/delete via *Edit profiles*
-  (ListItem has no long-press).
+  contact (vCard), Wi-Fi, encrypted **secret** (AES-256-GCM,
+  `WNFC1` payload, password never leaves the watch),
+  Bluetooth pairing, crypto address, TOTP (live code +
+  countdown page), fortune (random line per tap), counter
+  (increments when a phone taps the watch — observed via
+  the LocalHostApp SELECT, once per tap session), and
+  custom raw-NDEF profiles, stored as the SPEC JSON in
+  Qt.labs.settings. Tap a profile to make it active and
+  share it; edit/delete via *Edit profiles* (ListItem has
+  no long-press). Learned/read secret records prompt for
+  the password on-watch; wrong password reveals nothing.
+- **PIN lock** (optional, Settings) — 4-8 digit PIN stored
+  as PBKDF2-HMAC-SHA256 hash+salt; asked on launch and
+  before secret reveal/edit. No recovery.
+- **Saved tags library** — read/dumped tags saved named
+  (type/UID/memory/records), add manually by UID+type,
+  Emulate (serve NDEF via card emulation), Write to tag,
+  Rename, Delete, Favorite (favorites pinned on home).
+- **Detect reader** — live log of APDUs a phone/reader
+  sends the watch in card-emulation mode.
+- **Tag toolbox** — memory dump hex viewer, clone
+  (user pages only, UID/lock/config skipped, verified by
+  re-read), erase/format with confirm, NTAG password
+  set/remove/authenticate (PWD/PACK/AUTH0 via Transceive;
+  PROT/LOCK bits never touched; permanent-lock warning
+  in UI), NTAG password dictionary (candidate list tried
+  via PWD_AUTH with progress; auth-limit lock warning),
+  raw NDEF hex viewer/editor, history log (100 entries,
+  no secrets). Chip type is guessed from UID length /
+  memory size / SAK (NTAG213/215/216, Ultralight, Classic)
+  and shown after a read. **MIFARE Classic is detected
+  and reported unsupported**: nfcd has no Crypto1
+  authentication API.
+- **Tools** — password generator (CSPRNG, charset toggles,
+  save as secret/text profile), dice/coin with
+  share-as-text.
 - **Share with phone** — registers an
   `org.sailfishos.nfc.LocalHostApp` with nfcd
   (`RegisterLocalHostApp`, implicit selection) and requests
@@ -36,14 +68,22 @@ Tools) can write a new one into the watch ("learned tag").
 
 NDEF encoding lives in `src/ndefcodec.cpp` (std-only, shared
 spec table) and is used by both card emulation and tag
-writing; QML never re-encodes.
+writing; QML never re-encodes. Crypto and toolbox pure
+logic (secret payload, PIN, TOTP, NTAG commands, clone
+page plan, chip identification, APDU log formatting,
+saved-tag serialization) lives in `src/nfccrypto.cpp`
+(OpenSSL EVP) and is host-tested, including the SPEC
+pinned AES-GCM vector. NTAG password bytes are the first
+4 UTF-8 chars of the password (zero-padded), PACK the
+first 2 — same rule both platforms.
 
 ## Platform reality (read this first)
 
 - nfcd + nfcd-binder-plugin are in meta-asteroid but **not in
   the default image**, and `nfcd.service` is **disabled by
   default**. The IPK therefore declares
-  `Depends: libasteroidapp6-2, nfcd, nfcd-binder-plugin`, and
+  `Depends: libasteroidapp6-2, nfcd, nfcd-binder-plugin,
+  asteroid-virtualkeyboard, libcrypto3`, and
   the app tries to start the service and reports the result.
 - **No AsteroidOS watch rates NFC "good".** aurora (Pixel
   Watch 2) and beluga (OPPO Watch) are "partial"; everything
@@ -54,10 +94,9 @@ writing; QML never re-encodes.
   (`RegisterLocalHostApp`); older nfcd gets a plain-language
   status message and reader features still work.
 - Text entry uses AsteroidOS's TextField/virtual keyboard;
-  if `asteroid-virtualkeyboard` is not in the image, profile
-  editing fields cannot raise a keyboard (learn-from-phone
-  and saved tags still work). Adding it to Depends is a
-  one-line change if wanted.
+  `asteroid-virtualkeyboard` is in Depends for that reason.
+  `libcrypto3` (OpenSSL EVP) is in Depends for secret
+  profiles/PIN/TOTP; verified present in the nightly feed.
 
 ## Expected diagnostics on a watch without working NFC
 
@@ -91,7 +130,7 @@ cmake -S . -B build \
   -DAsteroidApp6_DIR=$HOME/workspace/toolchains/asteroid-deps/lib/cmake/asteroidapp6 \
   -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build build -j4
-cd build && cpack -G DEB   # asteroid-nfc-tools-0.1.0.ipk
+cd build && cpack -G DEB   # asteroid-nfc-tools-0.2.0.ipk
 ```
 
 One known cosmetic warning: Qt calls `Nfc-tools` an invalid
@@ -105,43 +144,53 @@ Host tests for the codec + Type 4 APDU logic (no Qt needed):
 
 ```sh
 g++ -std=c++17 -Wall -Wextra -Isrc \
-    src/ndefcodec.cpp src/type4tag.cpp \
-    tests/test_ndefcodec.cpp -o /tmp/test_ndefcodec \
+    src/ndefcodec.cpp src/type4tag.cpp src/nfccrypto.cpp \
+    tests/test_ndefcodec.cpp -lcrypto -o /tmp/test_ndefcodec \
     && /tmp/test_ndefcodec
 ```
 
 ## Install
 
 ```sh
-opkg install asteroid-nfc-tools-0.1.0.ipk
+opkg install asteroid-nfc-tools-0.2.0.ipk
 # nfcd is pulled in by Depends; if the service stays down:
 systemctl start nfcd   # or use Diagnostics -> Start nfcd
 ```
 
-## Verification status (2026-12-17)
+## Verification status (2026-12-18, v0.2.0)
 
 Verified:
 
 - Cross-compiled against the AsteroidOS Qt6 SDK
   (armv7vehf-neon); IPK produced by CPack and unpacked to
   check contents and the Depends line.
-- Host tests pass: profile record bytes (url/text/wifi open
-  + WPA2), TLV short/long/empty forms, hex handling, Type 4
-  SELECT/READ slicing/status words, learn-mode capture.
-- `main.qml` loads and renders the home page in qmlscene
-  (SDK host tools, real qml-asteroid controls, stub
-  NfcBackend; icons don't render in that harness) and passes
-  qmllint with only unqualified-access style warnings, same
-  as the reference apps.
+- Host tests pass (81): v0.1 record/TLV/Type 4 coverage
+  plus bt/crypto/totp/fortune/counter encodings, SPEC
+  pinned secret vector + decrypt/wrong-password, PIN
+  verify, RFC 6238 TOTP vectors, NTAG command
+  construction, clone page-skip, chip identification,
+  APDU log formatting, saved-tag serialization,
+  password generator.
+- v0.1 UI ran in the official AsteroidOS emulator
+  (teal theme screenshots, nfcd truthfully absent).
+  v0.2 `main.qml` passes qmllint with no errors (import
+  warnings only without import paths); new pages are not
+  yet emulator-shot. All icon names verified against the
+  asteroid-icons-ion source set.
 
 NOT verified:
 
-- **Not run on hardware.** No AsteroidOS watch with working
-  NFC is available here; every nfcd interaction (adapter
-  discovery, RequestMode, tag read/write, LocalHostApp
-  registration and APDU flow) is implemented against the
-  nfcd D-Bus XMLs (sailfishos/nfcd, plugins/dbus_service) but unproven against a
-  live nfcd.
+- **Not run on NFC hardware.** No AsteroidOS watch with
+  working NFC is available here; every nfcd interaction
+  (adapter discovery, RequestMode, tag read/write,
+  LocalHostApp registration/APDU flow, Transceive toolbox
+  operations, NTAG password/dictionary, clone verify) is
+  implemented against the nfcd D-Bus XMLs
+  (sailfishos/nfcd, plugins/dbus_service) but unproven
+  against a live nfcd and real tags. Counter increments
+  on the observed CE SELECT; if nfcd does not deliver
+  LocalHostApp callbacks as documented, counter/fortune
+  will not advance.
 - Whether the systemd StartUnit call is permitted for the
   app user (polkit) on a real image.
 - Round-screen layout beyond following the reference

@@ -2,8 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
 	asteroid-nfc-tools
-	VERSION 0.1.0
-	DESCRIPTION "Wrist NFC Tools for AsteroidOS: watch-as-tag profiles, tag read/write via nfcd"
+	VERSION 0.2.0
+	DESCRIPTION "Wrist NFC Tools for AsteroidOS: watch-as-tag profiles, encrypted secrets, tag toolbox via nfcd"
 )
 
 find_package(ECM REQUIRED NO_MODULE)
@@ -50,5 +50,8 @@ set(CPACK_PACKAGE_CONTACT "triksik")
 # the truth on its diagnostics page (see ../SPEC.md).
 # asteroid-virtualkeyboard: profile form fields need the watch keyboard,
 # which is not in the default image (proven in the emulator, 2026-12-17).
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "libasteroidapp6-2, nfcd, nfcd-binder-plugin, asteroid-virtualkeyboard")
+# libcrypto3: OpenSSL EVP for secret profiles/PIN/TOTP
+# (verified in the nightly feed Packages index, 2026-12-18:
+# Package: libcrypto3, Provides: libcrypto).
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "libasteroidapp6-2, nfcd, nfcd-binder-plugin, asteroid-virtualkeyboard, libcrypto3")
 include(CPack)
