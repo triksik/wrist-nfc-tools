@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Wrist NFC Tools</string>
+    <string name="hce_description">Share the active profile as an NFC tag</string>
+</resources>
