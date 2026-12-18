@@ -48,7 +48,11 @@ public class NfcHceService extends HostApduService {
         if (isSelectAid(commandApdu)) {
             tag.setMessage(ProfileStore.activeMessage(this));
         }
-        return tag.process(commandApdu);
+        byte[] response = tag.process(commandApdu);
+        // Detect reader: log what the reader/phone asked, Flipper-style.
+        ProfileStore.addApduLog(TagTools.formatApduLog(commandApdu, response));
+        broadcast(ProfileStore.ACTION_APDU);
+        return response;
     }
 
     @Override

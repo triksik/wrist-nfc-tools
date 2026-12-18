@@ -54,6 +54,40 @@ public final class NdefCodec {
             msg = record(0x02, "application/vnd.wfa.wsc", wifiPayload(value, extra));
         } else if ("custom".equals(kind)) {
             msg = fromHex(value);
+        } else if ("secret".equals(kind)) {
+            // value = plaintext, extra = password (never leaves the watch;
+            // only the WNFC1 ciphertext is in the record).
+            msg = record(0x02, SecretCrypto.MIME,
+                    SecretCrypto.encrypt(extra, value));
+        } else if ("bt".equals(kind)) {
+            msg = record(0x02, "application/vnd.bluetooth.ep.oob",
+                    bluetoothPayload(value));
+        } else if ("crypto".equals(kind)) {
+            String prefix = extra == null || extra.trim().length() == 0
+                    ? "bitcoin" : extra.trim().toLowerCase(java.util.Locale.US);
+            if (!prefix.equals("bitcoin") && !prefix.equals("ethereum")
+                    && !prefix.equals("litecoin") && !prefix.equals("dogecoin")) {
+                throw new IllegalArgumentException(
+                        "Crypto prefix must be bitcoin, ethereum, litecoin or dogecoin.");
+            }
+            msg = uriRecord(prefix + ":" + value.trim());
+        } else if ("totp".equals(kind)) {
+            // value = base32 secret, extra = issuer/label ("Issuer" or
+            // "Issuer:Label" — label defaults to the issuer).
+            String issuer = extra == null ? "" : extra.trim();
+            String label = issuer;
+            int colon = issuer.indexOf(':');
+            if (colon >= 0) {
+                label = issuer.substring(colon + 1).trim();
+                issuer = issuer.substring(0, colon).trim();
+            }
+            msg = uriRecord(Totp.otpauthUri(value, label, issuer));
+        } else if ("fortune".equals(kind)) {
+            // A fresh random line per encode = per tap (the HCE service
+            // re-encodes at SELECT time).
+            msg = textRecord(FunTools.pickFortune(value, new java.security.SecureRandom()));
+        } else if ("counter".equals(kind)) {
+            msg = textRecord(FunTools.counterText(value, FunTools.parseCount(extra)));
         } else {
             throw new IllegalArgumentException("Unknown profile kind: " + kind);
         }
@@ -83,6 +117,46 @@ public final class NdefCodec {
         payload[2] = 'n';
         System.arraycopy(body, 0, payload, 3, body.length);
         return record(0x01, "T", payload);
+    }
+
+    /**
+     * Bluetooth OOB pairing payload (SPEC v0.2): length(2 LE, incl.
+     * itself = 8) | type 0x01 (device address) | MAC reversed.
+     */
+    static byte[] bluetoothPayload(String mac) {
+        String clean = mac == null ? "" : mac.replaceAll("[^0-9a-fA-F]", "");
+        if (clean.length() != 12) {
+            throw new IllegalArgumentException(
+                    "Bluetooth address must look like AA:BB:CC:DD:EE:FF.");
+        }
+        byte[] addr = fromHex(clean);
+        byte[] payload = new byte[9];
+        payload[0] = 8;                 // length LE, including length field
+        payload[1] = 0;
+        payload[2] = 0x01;              // EIR type: device address
+        for (int i = 0; i < 6; i++) payload[3 + i] = addr[5 - i];
+        return payload;
+    }
+
+    /**
+     * If the message holds a Wrist NFC secret record, return its WNFC1
+     * payload; else null. Used by the decrypt prompt on learn/read.
+     */
+    public static byte[] secretPayloadOf(byte[] msg) {
+        if (msg == null) return null;
+        int[] pos = { 0 };
+        try {
+            while (pos[0] < msg.length) {
+                Record r = parseOne(msg, pos);
+                if (r.tnf == 0x02 && SecretCrypto.MIME.equalsIgnoreCase(r.type)
+                        && SecretCrypto.isSecretPayload(r.payload)) {
+                    return r.payload;
+                }
+            }
+        } catch (RuntimeException e) {
+            return null;
+        }
+        return null;
     }
 
     /**
@@ -228,6 +302,16 @@ public final class NdefCodec {
         }
         if (r.tnf == 0x02 && "text/x-vCard".equalsIgnoreCase(r.type)) {
             return "vCard: " + firstLine(new String(r.payload, charset()));
+        }
+        if (r.tnf == 0x02 && SecretCrypto.MIME.equalsIgnoreCase(r.type)) {
+            return "Encrypted secret (password needed to read)";
+        }
+        if (r.tnf == 0x02
+                && "application/vnd.bluetooth.ep.oob".equalsIgnoreCase(r.type)
+                && r.payload.length >= 9) {
+            byte[] mac = new byte[6];
+            for (int i = 0; i < 6; i++) mac[i] = r.payload[8 - i];
+            return "Bluetooth: " + toColonHex(mac);
         }
         if (r.tnf == 0x02 && "application/vnd.wfa.wsc".equalsIgnoreCase(r.type)) {
             String ssid = wifiSsid(r.payload);
