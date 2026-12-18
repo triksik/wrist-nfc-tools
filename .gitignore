@@ -1,0 +1,12 @@
+build/
+wearos/build/
+asteroid/build/
+research/
+*.apk
+*.apk.idsig
+*.ipk
+debug.keystore
+wearos/debug.keystore
+wearos/app/src/main/res/mipmap-*/ic_launcher.png
+asteroid-home-preview.png
+emulator/
