@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Categories=Applications;
+Exec=asteroid-nfc-tools
+Icon=ios-radio-outline
+X-Asteroid-Center-Color=#04252E
+X-Asteroid-Outer-Color=#0E7C86
