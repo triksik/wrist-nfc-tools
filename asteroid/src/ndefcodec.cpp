@@ -1,5 +1,7 @@
 #include "ndefcodec.h"
 
+#include <random>
+
 namespace ndef {
 namespace {
 
@@ -123,6 +125,52 @@ Bytes encodeProfile(const std::string &kind, const std::string &value,
     if (kind == "wifi")
         return mimeRecord("application/vnd.wfa.wsc",
                           wifiPayload(value, extra));
+    if (kind == "bt") {
+        // Bluetooth OOB pairing record: length(2 LE, incl.
+        // itself = 8) | type 0x01 (MAC) | MAC reversed.
+        Bytes mac;
+        if (!fromHex(value, mac) || mac.size() != 6) return Bytes();
+        Bytes payload{0x08, 0x00, 0x01};
+        for (int i = 5; i >= 0; i--) payload.push_back(mac[i]);
+        return mimeRecord("application/vnd.bluetooth.ep.oob", payload);
+    }
+    if (kind == "crypto") {
+        const std::string prefix = extra.empty() ? "bitcoin" : extra;
+        return uriRecord(prefix + ":" + value);
+    }
+    if (kind == "totp") {
+        // extra = "Issuer:Label" or just "Label".
+        std::string issuer = extra, label = extra;
+        const size_t colon = extra.find(':');
+        if (colon != std::string::npos) {
+            issuer = extra.substr(0, colon);
+            label = extra.substr(colon + 1);
+        }
+        if (label.empty()) label = "WristNFC";
+        if (issuer.empty()) issuer = "WristNFC";
+        return uriRecord("otpauth://totp/" + label
+                         + "?secret=" + value + "&issuer=" + issuer);
+    }
+    if (kind == "fortune") {
+        // One random non-empty line per share.
+        std::vector<std::string> lines;
+        std::string cur;
+        for (char c : value) {
+            if (c == '\n') {
+                if (!cur.empty()) lines.push_back(cur);
+                cur.clear();
+            } else if (c != '\r') {
+                cur.push_back(c);
+            }
+        }
+        if (!cur.empty()) lines.push_back(cur);
+        if (lines.empty()) return textRecord("");
+        std::random_device rd;
+        return textRecord(lines[rd() % lines.size()]);
+    }
+    if (kind == "counter") {
+        return textRecord(value + ": " + (extra.empty() ? "0" : extra));
+    }
     if (kind == "custom") {
         Bytes raw;
         if (!fromHex(value, raw)) return Bytes();

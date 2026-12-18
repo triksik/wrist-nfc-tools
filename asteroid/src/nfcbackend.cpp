@@ -1,12 +1,16 @@
 #include "nfcbackend.h"
 
+#include "nfccrypto.h"
+
 #include <QDBusArgument>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QTimer>
 #include <QDBusError>
+#include <QDateTime>
 #include <QMap>
 
+#include <cstring>
 #include <memory>
 
 namespace {
@@ -105,6 +109,11 @@ QString describeRecord(quint32 tnf, const QByteArray &type,
             i += 4 + len;
         }
         return QStringLiteral("Wi-Fi configuration");
+    }
+    if (tnf == 2
+        && typeStr == QStringLiteral("application/vnd.wristnfc.secret")) {
+        return QStringLiteral(
+            "Encrypted secret (password needed to reveal)");
     }
     if (tnf == 2) {
         return typeStr + QStringLiteral(": ")
@@ -399,6 +408,7 @@ void NfcBackend::onTagsChanged(const QList<QDBusObjectPath> &tags)
     if (tags.isEmpty()) {
         m_tagPath.clear();
         m_tagInterfaces.clear();
+        m_mifareClassic = false;
         rebuildDiagnostics();
         emit changed();
         return;
@@ -577,9 +587,112 @@ void NfcBackend::setActiveNdefHex(const QString &hex)
 QString NfcBackend::encodeProfile(const QString &kind, const QString &value,
                                   const QString &extra) const
 {
+    if (kind == QStringLiteral("secret")) {
+        // Fresh salt/nonce per encode; password (extra) never
+        // leaves the watch, only the WNFC1 payload is shared.
+        const ndef::Bytes payload = nfccrypto::secretPayload(
+            value.toStdString(), extra.toStdString());
+        if (payload.empty())
+            return QString();
+        return QString::fromStdString(ndef::toHex(
+            ndef::mimeRecord(nfccrypto::kSecretMime, payload)));
+    }
     const ndef::Bytes bytes = ndef::encodeProfile(
         kind.toStdString(), value.toStdString(), extra.toStdString());
     return QString::fromStdString(ndef::toHex(bytes));
+}
+
+QString NfcBackend::encryptSecretPayloadHex(const QString &plaintext,
+                                            const QString &password) const
+{
+    return QString::fromStdString(ndef::toHex(nfccrypto::secretPayload(
+        plaintext.toStdString(), password.toStdString())));
+}
+
+QVariantMap NfcBackend::decryptSecretPayloadHex(
+    const QString &payloadHex, const QString &password) const
+{
+    QVariantMap result;
+    ndef::Bytes payload;
+    std::string plain;
+    if (!ndef::fromHex(payloadHex.toStdString(), payload)
+        || !nfccrypto::isSecretPayload(payload)) {
+        result[QStringLiteral("ok")] = false;
+        result[QStringLiteral("error")] =
+            QStringLiteral("Not an encrypted secret record.");
+        return result;
+    }
+    if (!nfccrypto::secretDecrypt(payload, password.toStdString(),
+                                  plain)) {
+        result[QStringLiteral("ok")] = false;
+        result[QStringLiteral("error")] = QStringLiteral(
+            "Wrong password. Nothing was revealed.");
+        return result;
+    }
+    result[QStringLiteral("ok")] = true;
+    result[QStringLiteral("text")] = QString::fromStdString(plain);
+    return result;
+}
+
+QString NfcBackend::secretPayloadInNdef(const QString &ndefHex) const
+{
+    ndef::Bytes message;
+    if (!ndef::fromHex(ndefHex.toStdString(), message))
+        return QString();
+    return QString::fromStdString(
+        ndef::toHex(nfccrypto::secretPayloadFromNdef(message)));
+}
+
+QString NfcBackend::pinHash(const QString &pin) const
+{
+    return QString::fromStdString(
+        nfccrypto::pinHash(pin.toStdString()));
+}
+
+bool NfcBackend::pinVerify(const QString &pin,
+                           const QString &stored) const
+{
+    return nfccrypto::pinVerify(pin.toStdString(),
+                                stored.toStdString());
+}
+
+QString NfcBackend::totpCode(const QString &base32Secret) const
+{
+    return QString::fromStdString(nfccrypto::totpCode(
+        base32Secret.toStdString(),
+        QDateTime::currentSecsSinceEpoch()));
+}
+
+int NfcBackend::totpSecondsLeft() const
+{
+    return nfccrypto::totpSecondsLeft(
+        QDateTime::currentSecsSinceEpoch());
+}
+
+QString NfcBackend::generatePassword(int length, bool lower, bool upper,
+                                     bool digits, bool symbols) const
+{
+    nfccrypto::PasswordOptions opts;
+    opts.length = length;
+    opts.lower = lower;
+    opts.upper = upper;
+    opts.digits = digits;
+    opts.symbols = symbols;
+    return QString::fromStdString(nfccrypto::generatePassword(opts));
+}
+
+int NfcBackend::randomBelow(int bound) const
+{
+    return bound > 0
+               ? static_cast<int>(nfccrypto::randomBelow(
+                     static_cast<uint32_t>(bound)))
+               : 0;
+}
+
+bool NfcBackend::tagIsType2() const
+{
+    return m_tagPresent
+           && m_tagInterfaces.contains(kTagType2Interface);
 }
 
 void NfcBackend::writeActiveToTag()
@@ -677,8 +790,31 @@ void NfcBackend::readTag(const QString &tagPath)
                                  .toByteArray();
             if (uid.isEmpty())
                 uid = poll.value(QStringLiteral("NFCID0")).toByteArray();
-            if (!uid.isEmpty())
+            if (!uid.isEmpty()) {
                 lines << QStringLiteral("UID: ") + hexOf(uid);
+                m_lastTagUid = hexOf(uid);
+            }
+            // SEL_RES (SAK) 0x08/0x09/0x18 = MIFARE Classic.
+            // nfcd has no Crypto1 authentication API, so we
+            // detect and say so instead of faking support.
+            const QByteArray selRes =
+                poll.value(QStringLiteral("SEL_RES")).toByteArray();
+            m_lastSelRes = selRes.isEmpty() ? 0 : quint8(selRes[0]);
+            m_chipGuess = QString::fromStdString(
+                nfccrypto::identifyChip(
+                    m_lastTagUid.size() / 2,
+                    static_cast<size_t>(m_lastTagMemoryBytes),
+                    m_lastSelRes));
+            lines << QStringLiteral("Chip: ") + m_chipGuess;
+            m_mifareClassic = !selRes.isEmpty()
+                && (quint8(selRes[0]) == 0x08
+                    || quint8(selRes[0]) == 0x09
+                    || quint8(selRes[0]) == 0x18);
+            if (m_mifareClassic)
+                lines << QStringLiteral(
+                    "MIFARE Classic: detected, but nfcd cannot "
+                    "do Crypto1 authentication, so sector "
+                    "read/write is unsupported on AsteroidOS.");
         }
         if (!m_tagInterfaces.isEmpty())
             lines << QStringLiteral("Interfaces: ")
@@ -772,6 +908,18 @@ Type4Tag::Response NfcBackend::processApdu(quint8 cla, quint8 ins, quint8 p1,
                                            quint32 le)
 {
     Type4Tag::Response response = m_tag.process(cla, ins, p1, p2, data, le);
+    // A successful SELECT of the NDEF AID = a phone tapped us.
+    // Signal once per session (reset on Deselect/Stop) so
+    // counter/fortune profiles advance per tap, not per APDU.
+    m_apduLog.prepend(QString::fromStdString(nfccrypto::formatApdu(
+        cla, ins, p1, p2, data, response.sw1, response.sw2)));
+    if (m_apduLog.size() > 100)
+        m_apduLog = m_apduLog.mid(0, 100);
+    emit changed();
+    if (ins == 0xA4 && response.sw1 == 0x90 && !m_ceTapSignalled) {
+        m_ceTapSignalled = true;
+        emit ceTap();
+    }
     ndef::Bytes learned;
     if (m_tag.takeLearned(learned)) {
         m_activeNdef = learned;
@@ -788,6 +936,481 @@ Type4Tag::Response NfcBackend::processApdu(quint8 cla, quint8 ins, quint8 p1,
 void NfcBackend::hostReset()
 {
     m_tag.reset();
+    m_ceTapSignalled = false;
+}
+
+// ---- v0.2 tag toolbox ----
+
+bool NfcBackend::toolboxReady(const QString &action)
+{
+    QString why;
+    if (m_tagPath.isEmpty() || !m_tagPresent)
+        why = QStringLiteral(
+            "No tag in range. Turn the reader on and hold a "
+            "tag against the watch.");
+    else if (m_mifareClassic)
+        why = QStringLiteral(
+            "MIFARE Classic tag: nfcd has no Crypto1 "
+            "authentication, so toolbox operations are "
+            "unsupported on AsteroidOS.");
+    else if (!m_tagInterfaces.contains(kTagType2Interface))
+        why = QStringLiteral(
+            "This tag does not expose the Type 2 interface "
+            "(NTAG/Ultralight), so toolbox operations are "
+            "not available for it.");
+    if (why.isEmpty())
+        return true;
+    setStatus(why);
+    emit toolboxResult(action, false, why);
+    return false;
+}
+
+void NfcBackend::transceiveChain(
+    const QList<QByteArray> &cmds, int index,
+    std::function<void(bool, const QString &, const QByteArray &)> done)
+{
+    if (index >= cmds.size()) {
+        done(true, QString(), QByteArray());
+        return;
+    }
+    // Tag Transceive(data ay) -> response ay (interface v4).
+    callAsync(kDaemonService, m_tagPath, kTagInterface,
+              QStringLiteral("Transceive"), {cmds[index]},
+              [this, cmds, index, done](const QDBusMessage &reply) {
+        if (reply.type() == QDBusMessage::ErrorMessage) {
+            done(false, errorText(reply), QByteArray());
+            return;
+        }
+        const QByteArray response =
+            reply.arguments().value(0).toByteArray();
+        if (index == cmds.size() - 1) {
+            done(true, QString(), response);
+            return;
+        }
+        transceiveChain(cmds, index + 1, done);
+    });
+}
+
+void NfcBackend::readAllPages(
+    std::function<void(bool, const QString &, const QByteArray &)> done)
+{
+    // TagType2 ReadAllData() -> data ay. Fall back to
+    // Transceive READ 0x30 page-by-page is not possible
+    // without a page count, so ReadAllData is the source of
+    // truth for dump size; failure is reported plainly.
+    callAsync(kDaemonService, m_tagPath, kTagType2Interface,
+              QStringLiteral("ReadAllData"), {},
+              [done](const QDBusMessage &reply) {
+        if (reply.type() == QDBusMessage::ErrorMessage) {
+            done(false, errorText(reply), QByteArray());
+            return;
+        }
+        done(true, QString(),
+             reply.arguments().value(0).toByteArray());
+    });
+}
+
+void NfcBackend::dumpTag()
+{
+    if (!toolboxReady(QStringLiteral("dump")))
+        return;
+    setStatus(QStringLiteral("Dumping tag memory…"));
+    readAllPages([this](bool ok, const QString &error,
+                        const QByteArray &data) {
+        if (!ok) {
+            const QString detail = QStringLiteral(
+                "Memory dump failed (%1). The tag may be "
+                "password-protected; authenticate first.")
+                                       .arg(error);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("dump"), false, detail);
+            return;
+        }
+        m_dumpHex = hexOf(data);
+        m_lastTagMemoryBytes = data.size();
+        m_chipGuess = QString::fromStdString(
+            nfccrypto::identifyChip(
+                m_lastTagUid.size() / 2,
+                static_cast<size_t>(data.size()), m_lastSelRes));
+        m_dumpText = QString::fromStdString(
+            nfccrypto::hexDump(toBytes(data)));
+        const QString detail = QStringLiteral(
+            "Dumped %1 bytes (%2 pages).")
+                                   .arg(data.size())
+                                   .arg(data.size() / 4);
+        setStatus(detail);
+        emit toolboxResult(QStringLiteral("dump"), true, detail);
+    });
+}
+
+void NfcBackend::writeClone(const QString &dumpHex)
+{
+    if (!toolboxReady(QStringLiteral("clone")))
+        return;
+    ndef::Bytes dump;
+    if (!ndef::fromHex(dumpHex.toStdString(), dump)
+        || dump.size() % 4 != 0 || dump.empty()) {
+        const QString detail =
+            QStringLiteral("Saved dump is not valid page data.");
+        setStatus(detail);
+        emit toolboxResult(QStringLiteral("clone"), false, detail);
+        return;
+    }
+    setStatus(QStringLiteral("Cloning onto tag…"));
+    readAllPages([this, dump](bool ok, const QString &error,
+                              const QByteArray &target) {
+        if (!ok) {
+            const QString detail = QStringLiteral(
+                "Could not read the target tag (%1).").arg(error);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("clone"), false, detail);
+            return;
+        }
+        const int targetPages = target.size() / 4;
+        const int dumpPages = static_cast<int>(dump.size()) / 4;
+        if (targetPages < dumpPages) {
+            const QString detail = QStringLiteral(
+                "Target tag is smaller (%1 pages) than the "
+                "dump (%2 pages).")
+                                       .arg(targetPages)
+                                       .arg(dumpPages);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("clone"), false, detail);
+            return;
+        }
+        // Skip UID/lock/OTP (0-3) and config tail of BOTH
+        // tags; write user pages only.
+        QList<QByteArray> cmds;
+        for (int page : nfccrypto::cloneWritablePages(dumpPages)) {
+            if (page >= nfccrypto::configStartPage(targetPages))
+                break;
+            cmds << toByteArray(nfccrypto::ntagWriteCmd(
+                static_cast<uint8_t>(page),
+                ndef::Bytes(dump.begin() + page * 4,
+                            dump.begin() + page * 4 + 4)));
+        }
+        transceiveChain(cmds, 0,
+                        [this, dump](bool wok, const QString &werror,
+                                     const QByteArray &) {
+            if (!wok) {
+                const QString detail = QStringLiteral(
+                    "Clone write failed (%1). Keep the tag "
+                    "still and retry.").arg(werror);
+                setStatus(detail);
+                emit toolboxResult(QStringLiteral("clone"), false,
+                                   detail);
+                return;
+            }
+            // Verify by re-reading and comparing user pages.
+            readAllPages([this, dump](bool vok,
+                                      const QString &verror,
+                                      const QByteArray &back) {
+                if (!vok) {
+                    const QString detail = QStringLiteral(
+                        "Clone written but verify read failed "
+                        "(%1).").arg(verror);
+                    setStatus(detail);
+                    emit toolboxResult(QStringLiteral("clone"),
+                                       false, detail);
+                    return;
+                }
+                const int pages = static_cast<int>(dump.size()) / 4;
+                for (int page :
+                     nfccrypto::cloneWritablePages(pages)) {
+                    if (page * 4 + 4 > back.size()
+                        || std::memcmp(back.constData() + page * 4,
+                                       dump.data() + page * 4, 4)
+                               != 0) {
+                        const QString detail = QStringLiteral(
+                            "Clone verify mismatch at page %1.")
+                                                   .arg(page);
+                        setStatus(detail);
+                        emit toolboxResult(QStringLiteral("clone"),
+                                           false, detail);
+                        return;
+                    }
+                }
+                const QString detail = QStringLiteral(
+                    "Clone written and verified.");
+                setStatus(detail);
+                emit toolboxResult(QStringLiteral("clone"), true,
+                                   detail);
+            });
+        });
+    });
+}
+
+void NfcBackend::formatTag()
+{
+    if (!toolboxReady(QStringLiteral("format")))
+        return;
+    setStatus(QStringLiteral("Formatting tag…"));
+    readAllPages([this](bool ok, const QString &error,
+                        const QByteArray &data) {
+        if (!ok) {
+            const QString detail = QStringLiteral(
+                "Could not read the tag to format it (%1).")
+                                       .arg(error);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("format"), false,
+                               detail);
+            return;
+        }
+        QList<QByteArray> cmds;
+        for (int page :
+             nfccrypto::cloneWritablePages(data.size() / 4))
+            cmds << toByteArray(nfccrypto::ntagWriteCmd(
+                static_cast<uint8_t>(page), ndef::Bytes(4, 0)));
+        transceiveChain(cmds, 0,
+                        [this](bool wok, const QString &werror,
+                               const QByteArray &) {
+            const QString detail = wok
+                ? QStringLiteral("Tag formatted (user pages "
+                                 "zeroed).")
+                : QStringLiteral("Format failed (%1).").arg(werror);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("format"), wok, detail);
+        });
+    });
+}
+
+void NfcBackend::authenticateTag(const QString &password,
+                                 const QString &pack)
+{
+    if (!toolboxReady(QStringLiteral("auth")))
+        return;
+    const QByteArray cmd = toByteArray(nfccrypto::ntagPwdAuthCmd(
+        nfccrypto::pwdBytes(password.toStdString())));
+    transceiveChain({cmd}, 0,
+                    [this, pack](bool ok, const QString &error,
+                                 const QByteArray &response) {
+        if (!ok) {
+            const QString detail = QStringLiteral(
+                "Authentication failed (%1). Wrong password?")
+                                       .arg(error);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("auth"), false, detail);
+            return;
+        }
+        const ndef::Bytes want =
+            nfccrypto::packBytes(pack.toStdString());
+        const bool packOk = response.size() >= 2
+            && quint8(response[0]) == want[0]
+            && quint8(response[1]) == want[1];
+        const QString detail = packOk
+            ? QStringLiteral("Authenticated (PACK matches). "
+                             "Protected pages are open until "
+                             "the tag leaves the field.")
+            : QStringLiteral("Tag answered but PACK does not "
+                             "match — treat as not authenticated.");
+        setStatus(detail);
+        emit toolboxResult(QStringLiteral("auth"), packOk, detail);
+    });
+}
+
+void NfcBackend::setTagPassword(const QString &password,
+                                const QString &pack)
+{
+    if (!toolboxReady(QStringLiteral("setpwd")))
+        return;
+    setStatus(QStringLiteral("Setting tag password…"));
+    readAllPages([this, password, pack](bool ok,
+                                        const QString &error,
+                                        const QByteArray &data) {
+        const int pages = data.size() / 4;
+        if (!ok || nfccrypto::cfg0Page(pages) < 0) {
+            const QString detail = QStringLiteral(
+                "Could not read tag layout (%1); password "
+                "not set.").arg(error);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("setpwd"), false,
+                               detail);
+            return;
+        }
+        const int cfg0 = nfccrypto::cfg0Page(pages);
+        const ndef::Bytes currentCfg0(
+            data.begin() + cfg0 * 4, data.begin() + cfg0 * 4 + 4);
+        // Order: PWD, PACK, then AUTH0=4 last (protection
+        // starts only once AUTH0 is written). CFG1 (PROT/
+        // LOCK) is never touched.
+        QList<QByteArray> cmds;
+        cmds << toByteArray(nfccrypto::ntagWriteCmd(
+            static_cast<uint8_t>(nfccrypto::pwdPage(pages)),
+            nfccrypto::pwdBytes(password.toStdString())));
+        ndef::Bytes packPage = nfccrypto::packBytes(
+            pack.toStdString());
+        packPage.resize(4, 0);
+        cmds << toByteArray(nfccrypto::ntagWriteCmd(
+            static_cast<uint8_t>(nfccrypto::packPage(pages)),
+            packPage));
+        cmds << toByteArray(nfccrypto::ntagWriteCmd(
+            static_cast<uint8_t>(cfg0),
+            nfccrypto::cfg0WithAuth0(currentCfg0, 0x04)));
+        transceiveChain(cmds, 0,
+                        [this](bool wok, const QString &werror,
+                               const QByteArray &) {
+            const QString detail = wok
+                ? QStringLiteral("Password set. Pages from 4 "
+                                 "are now protected.")
+                : QStringLiteral("Setting password failed "
+                                 "(%1).").arg(werror);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("setpwd"), wok,
+                               detail);
+        });
+    });
+}
+
+void NfcBackend::removeTagPassword(const QString &password)
+{
+    if (!toolboxReady(QStringLiteral("removepwd")))
+        return;
+    // Authenticate first, then AUTH0=0xFF (protection off).
+    const QByteArray auth = toByteArray(nfccrypto::ntagPwdAuthCmd(
+        nfccrypto::pwdBytes(password.toStdString())));
+    transceiveChain({auth}, 0,
+                    [this](bool ok, const QString &error,
+                           const QByteArray &) {
+        if (!ok) {
+            const QString detail = QStringLiteral(
+                "Authentication failed (%1); password not "
+                "removed.").arg(error);
+            setStatus(detail);
+            emit toolboxResult(QStringLiteral("removepwd"), false,
+                               detail);
+            return;
+        }
+        readAllPages([this](bool rok, const QString &rerror,
+                            const QByteArray &data) {
+            const int pages = data.size() / 4;
+            if (!rok || nfccrypto::cfg0Page(pages) < 0) {
+                const QString detail = QStringLiteral(
+                    "Could not read tag layout (%1).").arg(rerror);
+                setStatus(detail);
+                emit toolboxResult(QStringLiteral("removepwd"),
+                                   false, detail);
+                return;
+            }
+            const int cfg0 = nfccrypto::cfg0Page(pages);
+            const ndef::Bytes currentCfg0(
+                data.begin() + cfg0 * 4,
+                data.begin() + cfg0 * 4 + 4);
+            const QByteArray cmd = toByteArray(
+                nfccrypto::ntagWriteCmd(
+                    static_cast<uint8_t>(cfg0),
+                    nfccrypto::cfg0WithAuth0(currentCfg0, 0xFF)));
+            transceiveChain({cmd}, 0,
+                            [this](bool wok,
+                                   const QString &werror,
+                                   const QByteArray &) {
+                const QString detail = wok
+                    ? QStringLiteral("Password protection "
+                                     "removed (AUTH0=FF).")
+                    : QStringLiteral("Removing protection "
+                                     "failed (%1).").arg(werror);
+                setStatus(detail);
+                emit toolboxResult(QStringLiteral("removepwd"),
+                                   wok, detail);
+            });
+        });
+    });
+}
+
+
+void NfcBackend::clearApduLog()
+{
+    m_apduLog.clear();
+    emit changed();
+}
+
+QString NfcBackend::makeSavedTagLine(const QString &name,
+    const QString &uid, const QString &type, const QString &ndefHex,
+    const QString &dumpHex, bool favorite) const
+{
+    nfccrypto::SavedTag tag;
+    tag.name = name.toStdString();
+    tag.uid = uid.toStdString();
+    tag.type = type.toStdString();
+    tag.ndefHex = ndefHex.toStdString();
+    tag.dumpHex = dumpHex.toStdString();
+    tag.favorite = favorite;
+    return QString::fromStdString(nfccrypto::savedTagToLine(tag));
+}
+
+QVariantMap NfcBackend::parseSavedTagLine(const QString &line) const
+{
+    QVariantMap map;
+    nfccrypto::SavedTag tag;
+    if (!nfccrypto::savedTagFromLine(line.toStdString(), tag))
+        return map;
+    map[QStringLiteral("name")] = QString::fromStdString(tag.name);
+    map[QStringLiteral("uid")] = QString::fromStdString(tag.uid);
+    map[QStringLiteral("type")] = QString::fromStdString(tag.type);
+    map[QStringLiteral("ndefHex")] =
+        QString::fromStdString(tag.ndefHex);
+    map[QStringLiteral("dumpHex")] =
+        QString::fromStdString(tag.dumpHex);
+    map[QStringLiteral("favorite")] = tag.favorite;
+    return map;
+}
+
+QString NfcBackend::identifyChip(int uidLen, int memoryBytes,
+                                 int selRes) const
+{
+    return QString::fromStdString(nfccrypto::identifyChip(
+        static_cast<size_t>(qMax(0, uidLen)),
+        static_cast<size_t>(qMax(0, memoryBytes)),
+        static_cast<quint8>(selRes)));
+}
+
+void NfcBackend::ntagDictionary(const QStringList &candidates,
+                                const QString &pack)
+{
+    if (!toolboxReady(QStringLiteral("dictionary")))
+        return;
+    if (candidates.isEmpty()) {
+        emit dictProgress(0, 0, QString());
+        return;
+    }
+    setStatus(QStringLiteral("Trying %1 passwords…")
+                  .arg(candidates.size()));
+    dictStep(candidates, pack, 0);
+}
+
+void NfcBackend::dictStep(const QStringList &candidates,
+                          const QString &pack, int index)
+{
+    if (index >= candidates.size()) {
+        setStatus(QStringLiteral(
+            "Dictionary exhausted: no password matched."));
+        emit dictProgress(candidates.size(), candidates.size(),
+                          QString());
+        emit toolboxResult(QStringLiteral("dictionary"), false,
+                           QStringLiteral("No match"));
+        return;
+    }
+    const QByteArray cmd = toByteArray(nfccrypto::ntagPwdAuthCmd(
+        nfccrypto::pwdBytes(candidates[index].toStdString())));
+    transceiveChain({cmd}, 0,
+                    [this, candidates, pack, index](
+                        bool ok, const QString &,
+                        const QByteArray &response) {
+        const ndef::Bytes want =
+            nfccrypto::packBytes(pack.toStdString());
+        const bool match = ok && response.size() >= 2
+            && quint8(response[0]) == want[0]
+            && quint8(response[1]) == want[1];
+        emit dictProgress(index + 1, candidates.size(),
+                          match ? candidates[index] : QString());
+        if (match) {
+            setStatus(QStringLiteral(
+                "Password found and tag authenticated."));
+            emit toolboxResult(QStringLiteral("dictionary"), true,
+                               QStringLiteral("Match found"));
+            return;
+        }
+        dictStep(candidates, pack, index + 1);
+    });
 }
 
 // ---- org.sailfishos.nfc.LocalHostApp (called by nfcd) ----

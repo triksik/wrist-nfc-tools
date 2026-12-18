@@ -1,8 +1,10 @@
 find_package(Qt6 REQUIRED COMPONENTS Core DBus Qml)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 add_library(${CMAKE_PROJECT_NAME}
 	main.cpp
 	nfcbackend.cpp
+	nfccrypto.cpp
 	ndefcodec.cpp
 	type4tag.cpp
 )
@@ -22,6 +24,7 @@ target_link_libraries(
 		Qt6::Core
 		Qt6::DBus
 		Qt6::Qml
+		OpenSSL::Crypto
 )
 
 install(

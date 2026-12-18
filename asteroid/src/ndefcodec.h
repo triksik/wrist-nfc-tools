@@ -36,6 +36,9 @@ Bytes mimeRecord(const std::string &mimeType, const Bytes &payload);
 Bytes wifiPayload(const std::string &ssid, const std::string &password);
 
 // Profile kind/value/extra -> complete NDEF message bytes.
+// v0.2 kinds bt/crypto/totp/fortune/counter included; "secret"
+// is encrypted by the backend (nfccrypto) and encodes empty
+// here so plaintext can never leak through this path.
 // Returns empty bytes for an unknown kind or invalid custom hex.
 Bytes encodeProfile(const std::string &kind, const std::string &value,
                     const std::string &extra);
