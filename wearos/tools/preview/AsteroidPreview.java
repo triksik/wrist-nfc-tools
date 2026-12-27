@@ -79,7 +79,7 @@ public final class AsteroidPreview {
         title("Profiles");
         row("link", "My link \u00b7", "https://asteroidos.org");
         row("lock", "Demo secret", "encrypted secret");
-        row("timer", "Demo TOTP", "TOTP code \u00b7 Demo:achraf");
+        row("timer", "Demo TOTP", "TOTP code \u00b7 Demo:test");
         row("smile", "Fortune", "3 fortunes, random per tap");
         end(out);
     }
@@ -108,7 +108,7 @@ public final class AsteroidPreview {
     private void totp(File out) throws Exception {
         begin();
         title("TOTP code");
-        body("Demo:achraf");
+        body("Demo:test");
         bigCode("030623");
         body("New code in 7 s");
         row("list", "Change profile", null);
