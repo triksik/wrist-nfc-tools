@@ -194,5 +194,5 @@ NOT verified:
 - Whether the systemd StartUnit call is permitted for the
   app user (polkit) on a real image.
 - Round-screen layout beyond following the reference
-  list-page pattern; needs Achraf's visual judgment on
+  list-page pattern; needs checking on
   device/emulator.
