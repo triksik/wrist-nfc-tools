@@ -401,14 +401,14 @@ public final class TestMain {
 
     private static void testVcardRecord() {
         System.out.println("vCard record");
-        String card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Achraf\r\nEND:VCARD";
+        String card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Test\r\nEND:VCARD";
         byte[] msg = NdefCodec.encodeProfile("vcard", card, "");
         check("MIME TNF + type", (msg[0] & 0x07) == 2
                 && new String(msg, 3, msg[1]).equals("text/x-vCard"));
         check("valid", NdefCodec.isValidMessage(msg));
         check("decodes name line",
                 NdefCodec.decodeToLines(msg).get(0).contains("VERSION:3.0")
-                        || NdefCodec.decodeToLines(msg).get(0).contains("FN:Achraf"));
+                        || NdefCodec.decodeToLines(msg).get(0).contains("FN:Test"));
     }
 
     private static void testCustomAndDecode() {
