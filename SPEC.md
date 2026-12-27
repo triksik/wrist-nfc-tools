@@ -107,7 +107,7 @@ the ground truth per device; nothing is assumed from the model.
 - Pure NDEF/Type-4 logic separated from platform code on both
   sides and host-tested where possible.
 
-## v0.2 additions (2026-12-18, Achraf: "useful and fun, not a demo")
+## v0.2 additions
 
 ### Encrypted secret profiles
 - New kind `secret`: value = plaintext secret text, extra = password.
@@ -177,7 +177,7 @@ the ground truth per device; nothing is assumed from the model.
 Version bump: app 0.2.0 both platforms. Release notes and README
 must describe v0.2 accurately (sweep stale v0.1 wording).
 
-### Flipper-style engagement (Achraf, 2026-12-18)
+### Flipper-style engagement
 Saved-tags library (named, favorite, emulate/write/rename/delete),
 add-manually by UID+type, Detect Reader APDU session log,
 tag info card with chip identification (NTAG213/215/216,
